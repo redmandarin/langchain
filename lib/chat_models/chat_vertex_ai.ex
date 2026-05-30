@@ -105,6 +105,7 @@ defmodule LangChain.ChatModels.ChatVertexAI do
     field :json_response, :boolean, default: false
     field :json_schema, :map, default: nil
     field :stream, :boolean, default: false
+    field :model_type, Ecto.Enum, values: [:publisher, :endpoint], default: :publisher
 
     # A list of maps for callback handlers (treated as internal)
     field :callbacks, {:array, :map}, default: []
@@ -132,6 +133,7 @@ defmodule LangChain.ChatModels.ChatVertexAI do
     :json_response,
     :json_schema,
     :stream,
+    :model_type,
     :req_config
   ]
   @required_fields [
@@ -527,8 +529,18 @@ defmodule LangChain.ChatModels.ChatVertexAI do
 
   @spec build_url(t()) :: String.t()
   defp build_url(%ChatVertexAI{endpoint: endpoint, model: model} = vertex_ai) do
-    "#{endpoint}/models/#{model}:#{get_action(vertex_ai)}?key=#{get_api_key(vertex_ai)}"
+    vertex_ai
+    |> model_path(endpoint, model)
+    |> Kernel.<>(":#{get_action(vertex_ai)}?key=#{get_api_key(vertex_ai)}")
     |> use_sse(vertex_ai)
+  end
+
+  defp model_path(%ChatVertexAI{model_type: :endpoint}, endpoint, _model) do
+    String.trim_trailing(endpoint, "/")
+  end
+
+  defp model_path(_vertex_ai, endpoint, model) do
+    "#{String.trim_trailing(endpoint, "/")}/models/#{model}"
   end
 
   @spec use_sse(String.t(), t()) :: String.t()
@@ -539,8 +551,54 @@ defmodule LangChain.ChatModels.ChatVertexAI do
   defp get_action(%ChatVertexAI{stream: false}), do: "generateContent"
   defp get_action(%ChatVertexAI{stream: true}), do: "streamGenerateContent"
 
+  def complete_final_delta(data) when data in [nil, ""] do
+    {:error,
+     LangChainError.exception(
+       type: "unexpected_response",
+       message: "Empty streaming response",
+       original: data
+     )}
+  end
+
   def complete_final_delta(data) when is_list(data) do
-    update_in(data, [Access.at(-1), Access.at(-1)], &%{&1 | status: :complete})
+    case last_delta_path(data) do
+      {outer_index, inner_index} ->
+        update_in(
+          data,
+          [Access.at(outer_index), Access.at(inner_index)],
+          &%{
+            &1
+            | status: :complete
+          }
+        )
+
+      nil ->
+        {:error,
+         LangChainError.exception(
+           type: "unexpected_response",
+           message: "Empty streaming response",
+           original: data
+         )}
+    end
+  end
+
+  defp last_delta_path(data) do
+    data
+    |> Enum.with_index()
+    |> Enum.reverse()
+    |> Enum.find_value(fn
+      {chunk, outer_index} when is_list(chunk) ->
+        chunk
+        |> Enum.with_index()
+        |> Enum.reverse()
+        |> Enum.find_value(fn
+          {%MessageDelta{}, inner_index} -> {outer_index, inner_index}
+          {_other, _inner_index} -> nil
+        end)
+
+      {_chunk, _outer_index} ->
+        nil
+    end)
   end
 
   def do_process_response(model, response, message_type \\ Message)
@@ -844,7 +902,8 @@ defmodule LangChain.ChatModels.ChatVertexAI do
         :receive_timeout,
         :json_response,
         :json_schema,
-        :stream
+        :stream,
+        :model_type
       ],
       @current_config_version
     )

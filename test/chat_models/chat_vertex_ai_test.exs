@@ -454,6 +454,28 @@ defmodule ChatModels.ChatVertexAITest do
     end
   end
 
+  describe "complete_final_delta/1" do
+    test "marks the last streamed delta complete" do
+      first_delta = MessageDelta.new!(%{role: :assistant, content: "Hello"})
+      final_delta = MessageDelta.new!(%{role: :assistant, content: " world"})
+
+      assert [[^first_delta, %MessageDelta{status: :complete}]] =
+               ChatVertexAI.complete_final_delta([[first_delta, final_delta]])
+    end
+
+    test "marks the last streamed delta complete when trailing chunks are empty" do
+      delta = MessageDelta.new!(%{role: :assistant, content: "Hello"})
+
+      assert [[%MessageDelta{status: :complete}], []] =
+               ChatVertexAI.complete_final_delta([[delta], []])
+    end
+
+    test "returns an error for an empty streamed response body" do
+      assert {:error, %LangChainError{type: "unexpected_response", original: ""}} =
+               ChatVertexAI.complete_final_delta("")
+    end
+  end
+
   describe "filter_parts_for_types/2" do
     test "returns a single functionCall type" do
       parts = [
@@ -549,6 +571,7 @@ defmodule ChatModels.ChatVertexAITest do
       assert result == %{
                "endpoint" => "http://localhost:1234/",
                "model" => @test_model,
+               "model_type" => "publisher",
                "module" => "Elixir.LangChain.ChatModels.ChatVertexAI",
                "receive_timeout" => 60000,
                "thinking_config" => nil,
@@ -701,6 +724,65 @@ defmodule ChatModels.ChatVertexAITest do
   end
 
   describe "req_config" do
+    test "builds publisher model URL by default" do
+      expect(Req, :post, fn req_struct ->
+        assert URI.to_string(req_struct.url) ==
+                 "http://localhost:1234/models/#{@test_model}:generateContent?key="
+
+        {:error, RuntimeError.exception("Something went wrong")}
+      end)
+
+      model =
+        ChatVertexAI.new!(%{
+          endpoint: "http://localhost:1234/",
+          stream: false,
+          model: @test_model
+        })
+
+      assert {:error, _} = ChatVertexAI.call(model, "prompt", [])
+      verify!()
+    end
+
+    test "builds deployed endpoint URL when model_type is endpoint" do
+      expect(Req, :post, fn req_struct ->
+        assert URI.to_string(req_struct.url) ==
+                 "http://localhost:1234/projects/p/locations/l/endpoints/123:generateContent?key="
+
+        {:error, RuntimeError.exception("Something went wrong")}
+      end)
+
+      model =
+        ChatVertexAI.new!(%{
+          endpoint: "http://localhost:1234/projects/p/locations/l/endpoints/123",
+          stream: false,
+          model: "readable-display-name",
+          model_type: :endpoint
+        })
+
+      assert {:error, _} = ChatVertexAI.call(model, "prompt", [])
+      verify!()
+    end
+
+    test "builds streamed deployed endpoint URL when model_type is endpoint" do
+      expect(Req, :post, fn req_struct, _opts ->
+        assert URI.to_string(req_struct.url) ==
+                 "http://localhost:1234/projects/p/locations/l/endpoints/123:streamGenerateContent?key=&alt=sse"
+
+        {:error, RuntimeError.exception("Something went wrong")}
+      end)
+
+      model =
+        ChatVertexAI.new!(%{
+          endpoint: "http://localhost:1234/projects/p/locations/l/endpoints/123",
+          stream: true,
+          model: "readable-display-name",
+          model_type: :endpoint
+        })
+
+      assert {:error, _} = ChatVertexAI.call(model, "prompt", [])
+      verify!()
+    end
+
     test "merges req_config into the request (non-streaming)" do
       expect(Req, :post, fn req_struct ->
         # assert headers from req_config
